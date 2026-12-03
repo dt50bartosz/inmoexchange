@@ -11,7 +11,8 @@ import { Input } from "@/components/ui/Input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import PanelCard from "@/components/panel/PanelCard";
 import { ADMIN_ROUTES } from "@/lib/constants/admin";
-import { LEAD_CSV_COLUMNS, LEAD_IMPORT_MAX_ROWS, leadCsvRowSchema, type LeadCsvColumn } from "@/lib/schemas/developer-leads";
+import { Textarea } from "@/components/ui/textarea";
+import { LEAD_CSV_COLUMNS, LEAD_IMPORT_MAX_ROWS, leadCsvPhones, leadCsvRowSchema, type LeadCsvColumn } from "@/lib/schemas/developer-leads";
 import { importDeveloperLeadsAction, type ImportReport } from "@/app/[locale]/admin/promotoras-llamadas/server/actions";
 import AdminPage from "../ui/AdminPage";
 import { LEAD_STATUS_LABELS } from "./lead-ui";
@@ -21,6 +22,8 @@ type PreviewRow = {
   row: number;
   cells: Record<LeadCsvColumn, string>;
   errors: string[];
+  /** As they will be saved (the "phones" cell split, each type guessed). */
+  phones: ReturnType<typeof leadCsvPhones>;
 };
 
 const MESSAGES: Record<string, string> = {
@@ -38,10 +41,40 @@ const fieldName = (path: string) => {
   return m ? `Phone number ${Number(m[1]) + 1}` : path;
 };
 
-/** Header cell → template column, ignoring case, spaces, dashes and underscores ("Contact person" → contactPerson). */
-const COLUMN_BY_KEY = new Map(LEAD_CSV_COLUMNS.map((c) => [c.toLowerCase(), c]));
+/** Other header names people use for the template columns (already lower case, without spaces, dashes or underscores). */
+const ALIASES: Record<string, LeadCsvColumn> = {
+  contact: "contactPerson",
+  contactname: "contactPerson",
+  person: "contactPerson",
+  name: "contactPerson",
+  phone: "phones",
+  phonenumbers: "phones",
+  telephone: "phones",
+  tel: "phones",
+  telefono: "phones",
+  telefonos: "phones",
+  web: "website",
+  url: "website",
+  zone: "area",
+  location: "area",
+  note: "notes",
+};
+
+/** Header cell → template column, ignoring case, accents, spaces, dashes and underscores ("Contact person" → contactPerson). */
+const COLUMN_BY_KEY = new Map<string, LeadCsvColumn>([...LEAD_CSV_COLUMNS.map((c) => [c.toLowerCase(), c] as const), ...Object.entries(ALIASES)]);
 // The invisible BOM that Excel puts before the first header is ignored too
-const toColumn = (h: string) => COLUMN_BY_KEY.get(h.replace(/^\uFEFF/, "").trim().toLowerCase().replace(/[\s_-]+/g, "")) ?? null;
+const toColumn = (h: string) =>
+  COLUMN_BY_KEY.get(
+    h
+      .replace(/^\uFEFF/, "")
+      .trim()
+      .toLowerCase()
+      .normalize("NFD")
+      .replace(/[\u0300-\u036F]/g, "")
+      .replace(/[\s_-]+/g, "")
+  ) ?? null;
+
+const PHONE_TYPE_LABELS = { mobile: "Mobile", office: "Office", whatsapp: "WhatsApp", other: "Other" } as const;
 
 /** The template: the header row plus nothing else (no example people in it). */
 function downloadTemplate() {
@@ -66,13 +99,28 @@ export default function LeadImport() {
   const [report, setReport] = useState<ImportReport | null>(null);
   const [busy, startTransition] = useTransition();
 
+  const [pasted, setPasted] = useState("");
+
   const read = (file: File) => {
-    setReport(null);
     setFileName(file.name);
     setSource((s) => s || `CSV import: ${file.name}`);
-    Papa.parse<Record<string, string>>(file, {
+    parse(file);
+  };
+
+  const readPasted = () => {
+    if (!pasted.trim()) return;
+    setFileName("Pasted rows");
+    parse(pasted.trim());
+  };
+
+  // Papa guesses the separator: tab (rows copied from Sheets / Excel), comma or semicolon
+  const parse = (input: File | string) => {
+    setReport(null);
+    // Same options for a File and a string; the cast only picks the File overload's typings (error fires for files only)
+    Papa.parse<Record<string, string>>(input as File, {
       header: true,
       skipEmptyLines: "greedy",
+      delimitersToGuess: ["\t", ",", ";", "|"],
       transform: (v) => (typeof v === "string" ? v : ""),
       complete: (res) => {
         const headers = res.meta.fields ?? [];
@@ -87,7 +135,7 @@ export default function LeadImport() {
         });
         setParsed({ rows, unknown, missing });
       },
-      error: () => toast.error("Couldn't read this file. Save it as CSV (comma or semicolon separated) and try again."),
+      error: () => toast.error("Couldn't read this. Use a CSV file (comma, semicolon or tab separated) or paste rows with a header row."),
     });
   };
 
@@ -98,7 +146,7 @@ export default function LeadImport() {
       const withSource = { ...cells, source: cells.source || source.trim() };
       const r = leadCsvRowSchema.safeParse(withSource);
       const errors = r.success ? [] : r.error.issues.map((iss) => `${fieldName(iss.path.join("."))} ${MESSAGES[String(iss.message)] ?? "is not valid"}`);
-      return { row, cells: withSource, errors };
+      return { row, cells: withSource, errors, phones: leadCsvPhones(withSource) };
     });
   }, [parsed, source]);
 
@@ -135,8 +183,9 @@ export default function LeadImport() {
     >
       <PanelCard className="mb-6 grid gap-4 p-5">
         <p className="text-sm text-muted-foreground">
-          Columns (first row): <span className="font-mono text-xs text-foreground">{LEAD_CSV_COLUMNS.join(", ")}</span>. Only <strong>company</strong> and{" "}
-          <strong>source</strong> are required; phone numbers are imported exactly as written; an empty status means “New”.
+          Columns (first row): <span className="font-mono text-xs text-foreground">{LEAD_CSV_COLUMNS.join(", ")}</span>. Also understood: <span className="font-mono text-xs text-foreground">contact</span>,{" "}
+          <span className="font-mono text-xs text-foreground">phone</span>. Only <strong>company</strong> and <strong>source</strong> are required; phone numbers
+          are imported exactly as written; an empty status means “New”.
         </p>
         <div className="grid gap-4 sm:grid-cols-2">
           <div>
@@ -144,7 +193,7 @@ export default function LeadImport() {
             <input
               ref={fileRef}
               type="file"
-              accept=".csv,text/csv"
+              accept=".csv,.tsv,.txt,text/csv,text/tab-separated-values,text/plain"
               hidden
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -165,6 +214,27 @@ export default function LeadImport() {
             <Input id="lead-import-source" value={source} onChange={(e) => setSource(e.target.value)} placeholder="Where these contacts came from" maxLength={120} />
             <p className="mt-1 text-xs text-muted-foreground">Saved on every row whose source column is empty (GDPR: where each contact came from).</p>
           </div>
+        </div>
+        <div>
+          <label htmlFor="lead-import-paste" className="mb-1.5 block text-sm font-medium">
+            Or paste rows
+          </label>
+          <Textarea
+            id="lead-import-paste"
+            value={pasted}
+            onChange={(e) => setPasted(e.target.value)}
+            rows={6}
+            spellCheck={false}
+            placeholder={"company\tcontact\tphones\tarea\tstatus\twebsite\trole\tnotes\tsource\n…"}
+            className="font-mono text-xs"
+          />
+          <p className="mt-1 text-xs text-muted-foreground">
+            Copy the rows from Sheets or Excel with the header row (tab, comma or semicolon separated). A <span className="font-mono">phones</span> cell can hold
+            several numbers separated by commas: 6/7… is saved as mobile, 8/9… as office, others as other.
+          </p>
+          <Button type="button" variant="outline" className="mt-2" onClick={readPasted} disabled={busy || !pasted.trim()}>
+            Check pasted rows
+          </Button>
         </div>
       </PanelCard>
 
@@ -265,21 +335,12 @@ export default function LeadImport() {
                         {r.cells.role && <p className="truncate text-xs text-muted-foreground">{r.cells.role}</p>}
                       </TableCell>
                       <TableCell className="text-sm">
-                        {(
-                          [
-                            ["Mobile", r.cells.mobile],
-                            ["Office", r.cells.office],
-                            ["WhatsApp", r.cells.whatsapp],
-                            ["Other", r.cells.otherPhone],
-                          ] as const
-                        )
-                          .filter(([, n]) => n)
-                          .map(([t, n]) => (
-                            <span key={t} className="block whitespace-nowrap">
-                              {n} <span className="text-xs text-muted-foreground">{t}</span>
-                            </span>
-                          ))}
-                        {!r.cells.mobile && !r.cells.office && !r.cells.whatsapp && !r.cells.otherPhone && <span className="text-muted-foreground">No number</span>}
+                        {r.phones.map((p, i) => (
+                          <span key={i} className="block whitespace-nowrap">
+                            {p.number} <span className="text-xs text-muted-foreground">{PHONE_TYPE_LABELS[p.type]}</span>
+                          </span>
+                        ))}
+                        {r.phones.length === 0 && <span className="text-muted-foreground">No number</span>}
                       </TableCell>
                       <TableCell className="max-w-[140px] truncate text-muted-foreground">{r.cells.area || "—"}</TableCell>
                       <TableCell className="text-sm">{r.cells.status || "new"}</TableCell>

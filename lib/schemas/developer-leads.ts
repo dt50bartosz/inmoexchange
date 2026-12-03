@@ -78,6 +78,8 @@ export const LEAD_CSV_COLUMNS = [
   "office",
   "whatsapp",
   "otherPhone",
+  /** Several numbers in one cell ("+34 672 602 157, +34 672 602 738"); the type is guessed from each number. */
+  "phones",
   "email",
   "website",
   "area",
@@ -89,6 +91,40 @@ export type LeadCsvColumn = (typeof LEAD_CSV_COLUMNS)[number];
 
 const cell = z.string().optional().default("");
 
+/**
+ * Guess the type of a Spanish number from its first digit after the country code: 6/7 → mobile, 8/9 → office
+ * (landline), anything else (foreign, short…) → other. The number itself is never changed.
+ */
+export function guessPhoneType(number: string): LeadPhoneType {
+  let d = number.replace(/\D/g, "");
+  if (d.startsWith("0034")) d = d.slice(4);
+  else if (d.startsWith("34") && d.length === 11) d = d.slice(2);
+  if (d.length !== 9) return "other";
+  if (d[0] === "6" || d[0] === "7") return "mobile";
+  if (d[0] === "8" || d[0] === "9") return "office";
+  return "other";
+}
+
+/** The numbers of one CSV row: the typed columns first, then every number of the "phones" cell (split on , ; / |). */
+export function leadCsvPhones(r: Partial<Record<LeadCsvColumn, string>>): { type: LeadPhoneType; number: string; label: string }[] {
+  const typed = (
+    [
+      ["mobile", r.mobile],
+      ["office", r.office],
+      ["whatsapp", r.whatsapp],
+      ["other", r.otherPhone],
+    ] as const
+  )
+    .map(([type, n]) => ({ type, number: (n ?? "").trim() }))
+    .filter((p) => p.number !== "");
+  const listed = (r.phones ?? "")
+    .split(/[,;/|]/)
+    .map((n) => n.trim())
+    .filter(Boolean)
+    .map((number) => ({ type: guessPhoneType(number), number }));
+  return [...typed, ...listed].map((p) => ({ ...p, label: "" }));
+}
+
 /** One CSV row → the same values as the form (status defaults to "new"). */
 export const leadCsvRowSchema = z
   .object(Object.fromEntries(LEAD_CSV_COLUMNS.map((c) => [c, cell])) as Record<LeadCsvColumn, typeof cell>)
@@ -96,20 +132,11 @@ export const leadCsvRowSchema = z
     company: r.company,
     contactPerson: r.contactPerson,
     role: r.role,
-    phones: (
-      [
-        ["mobile", r.mobile],
-        ["office", r.office],
-        ["whatsapp", r.whatsapp],
-        ["other", r.otherPhone],
-      ] as const
-    )
-      .filter(([, n]) => n.trim() !== "")
-      .map(([type, number]) => ({ type, number: number.trim(), label: "" })),
+    phones: leadCsvPhones(r),
     email: r.email,
     website: r.website,
     area: r.area,
-    status: r.status.trim() === "" ? "new" : r.status.trim(),
+    status: r.status.trim() === "" ? "new" : r.status.trim().toLowerCase(),
     source: r.source,
     notes: r.notes,
     nextCallAt: "",
