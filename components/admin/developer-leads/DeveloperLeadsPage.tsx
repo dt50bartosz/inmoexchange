@@ -1,17 +1,23 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Plus, Search, Upload } from "lucide-react";
-import { Link } from "@/i18n/navigation";
-import { buttonVariants } from "@/components/ui/Button";
+import { useMemo, useState, useTransition } from "react";
+import { Pencil, PhoneCall, Plus, Search, Trash2, Upload, X } from "lucide-react";
+import { toast } from "sonner";
+import { Link, useRouter } from "@/i18n/navigation";
+import { Button, buttonVariants } from "@/components/ui/Button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/Input";
 import { Switch } from "@/components/ui/switch";
+import { deleteDeveloperLeadsAction, setDeveloperLeadsStatusAction } from "@/app/[locale]/admin/promotoras-llamadas/server/actions";
+import ConfirmDialog from "../ui/ConfirmDialog";
+import LogCallForm from "./LogCallForm";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import SimpleSelect from "@/components/panel/SimpleSelect";
 import Pagination from "@/components/properties/list/Pagination";
 import LocalTime from "@/components/developers/LocalTime";
 import { ADMIN_PAGE_SIZE, ADMIN_ROUTES } from "@/lib/constants/admin";
-import { CLOSED_LEAD_STATUSES, LEAD_STATUSES } from "@/lib/schemas/developer-leads";
+import { CLOSED_LEAD_STATUSES, LEAD_STATUSES, type LeadStatus } from "@/lib/schemas/developer-leads";
 import type { DeveloperLead } from "@/types/developer-leads";
 import AdminPage from "../ui/AdminPage";
 import { LEAD_STATUS_LABELS, LeadStatusBadge, PhoneLink } from "./lead-ui";
@@ -37,6 +43,57 @@ export default function DeveloperLeadsPage({ leads }: { leads: Row[] }) {
   const [quick, setQuick] = useState<Quick>("all");
   const [showClosed, setShowClosed] = useState(false);
   const [page, setPage] = useState(1);
+  const router = useRouter();
+  /** Ticked rows (ids). Kept across filters and pages; rows deleted meanwhile drop out via selectedRows. */
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [bulkStatus, setBulkStatus] = useState<LeadStatus | "">("");
+  /** "Called" dialog for this developer. */
+  const [calling, setCalling] = useState<Row | null>(null);
+  /** Developers waiting for the delete confirmation (one row or the ticked rows). */
+  const [toDelete, setToDelete] = useState<Row[] | null>(null);
+  const [busy, startBusy] = useTransition();
+
+  const selectedRows = useMemo(() => leads.filter((l) => selected.has(l.id)), [leads, selected]);
+  const toggle = (id: string, on: boolean) =>
+    setSelected((s) => {
+      const next = new Set(s);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+
+  const remove = (targets: Row[]) =>
+    startBusy(async () => {
+      const res = await deleteDeveloperLeadsAction(targets.map((t) => t.id)).catch(() => null);
+      if (!res?.ok) {
+        toast.error("Couldn't delete. Try again.");
+        return;
+      }
+      toast.success(targets.length === 1 ? `${targets[0].company} deleted permanently.` : `${res.data.deleted} developers deleted permanently.`);
+      setSelected((s) => {
+        const next = new Set(s);
+        for (const t of targets) next.delete(t.id);
+        return next;
+      });
+      router.refresh();
+    });
+
+  const applyStatus = () =>
+    startBusy(async () => {
+      if (!bulkStatus || !selectedRows.length) return;
+      const res = await setDeveloperLeadsStatusAction(
+        selectedRows.map((r) => r.id),
+        bulkStatus
+      ).catch(() => null);
+      if (!res?.ok) {
+        toast.error("Couldn't change the status. Try again.");
+        return;
+      }
+      toast.success(`${res.data.changed} developer${res.data.changed === 1 ? "" : "s"} set to “${LEAD_STATUS_LABELS[bulkStatus]}”.`);
+      setBulkStatus("");
+      setSelected(new Set());
+      router.refresh();
+    });
 
   const areas = useMemo(() => [...new Set(leads.map((l) => l.area.trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)), [leads]);
   const counts = useMemo(
@@ -70,6 +127,19 @@ export default function DeveloperLeadsPage({ leads }: { leads: Row[] }) {
   const pageCount = Math.max(1, Math.ceil(rows.length / ADMIN_PAGE_SIZE));
   const current = Math.min(page, pageCount);
   const visible = rows.slice((current - 1) * ADMIN_PAGE_SIZE, current * ADMIN_PAGE_SIZE);
+  // The header box ticks every row matching the filters (all pages), not only this page
+  const allTicked = rows.length > 0 && rows.every((r) => selected.has(r.id));
+  const someTicked = !allTicked && rows.some((r) => selected.has(r.id));
+  const tickAll = (on: boolean) =>
+    setSelected((s) => {
+      const next = new Set(s);
+      for (const r of rows) {
+        if (on) next.add(r.id);
+        else next.delete(r.id);
+      }
+      return next;
+    });
+  const callsIn = (list: Row[]) => list.reduce((n, l) => n + l.callLog.length, 0);
   const reset = <T,>(fn: (v: T) => void) => (v: T) => {
     fn(v);
     setPage(1);
@@ -136,10 +206,51 @@ export default function DeveloperLeadsPage({ leads }: { leads: Row[] }) {
         {rows.length} {rows.length === 1 ? "developer" : "developers"} · in call order
       </p>
 
+      {selectedRows.length > 0 && (
+        <div role="region" aria-label="Ticked developers" className="sticky top-2 z-10 mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-primary/30 bg-card p-3 shadow-sm">
+          <span className="mr-1 text-sm font-medium tabular-nums">{selectedRows.length} ticked</span>
+          {!allTicked && rows.length > selectedRows.length && (
+            <Button type="button" variant="link" size="sm" className="px-1" onClick={() => tickAll(true)}>
+              Tick all {rows.length} matching
+            </Button>
+          )}
+          <div className="ml-auto flex flex-wrap items-center gap-2">
+            <div className="w-48">
+              <SimpleSelect
+                aria-label="New status for the ticked developers"
+                value={bulkStatus || "__pick__"}
+                onChange={(v) => setBulkStatus(v === "__pick__" ? "" : (v as LeadStatus))}
+                options={[{ value: "__pick__", label: "Change status to…" }, ...LEAD_STATUSES.map((s) => ({ value: s, label: LEAD_STATUS_LABELS[s] }))]}
+              />
+            </div>
+            <Button type="button" variant="outline" size="sm" disabled={busy || !bulkStatus} onClick={applyStatus}>
+              Apply
+            </Button>
+            <Button type="button" variant="destructive" size="sm" disabled={busy} onClick={() => setToDelete(selectedRows)}>
+              <Trash2 aria-hidden className="size-4" />
+              Delete {selectedRows.length}
+            </Button>
+            <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => setSelected(new Set())}>
+              <X aria-hidden className="size-4" />
+              Clear
+            </Button>
+          </div>
+        </div>
+      )}
+
       <div className="overflow-x-auto rounded-xl border bg-card">
-        <Table className="min-w-[1000px]">
+        <Table className="min-w-[1150px]">
           <TableHeader>
             <TableRow>
+              <TableHead className="w-10">
+                <Checkbox
+                  aria-label={allTicked ? "Untick all developers" : `Tick all ${rows.length} developers matching the filters`}
+                  checked={allTicked}
+                  indeterminate={someTicked}
+                  disabled={rows.length === 0}
+                  onCheckedChange={() => tickAll(!allTicked)}
+                />
+              </TableHead>
               <TableHead>Company</TableHead>
               <TableHead>Contact</TableHead>
               <TableHead>Main phone</TableHead>
@@ -147,12 +258,13 @@ export default function DeveloperLeadsPage({ leads }: { leads: Row[] }) {
               <TableHead>Status</TableHead>
               <TableHead>Last call</TableHead>
               <TableHead>Next call</TableHead>
+              <TableHead className="text-right">Actions</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {visible.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-12 text-center text-muted-foreground">
+                <TableCell colSpan={9}className="py-12 text-center text-muted-foreground">
                   {leads.length === 0 ? (
                     <>
                       No developers yet.{" "}
@@ -172,7 +284,10 @@ export default function DeveloperLeadsPage({ leads }: { leads: Row[] }) {
               </TableRow>
             ) : (
               visible.map((l) => (
-                <TableRow key={l.id} className={l.due ? "bg-warning/5" : undefined}>
+                <TableRow key={l.id} data-state={selected.has(l.id) ? "selected" : undefined} className={l.due ? "bg-warning/5" : undefined}>
+                  <TableCell>
+                    <Checkbox aria-label={`Tick ${l.company}`} checked={selected.has(l.id)} onCheckedChange={(on) => toggle(l.id, Boolean(on))} />
+                  </TableCell>
                   <TableCell className="max-w-[240px]">
                     <Link href={ADMIN_ROUTES.developerLead(l.id)} className="block truncate font-medium hover:underline">
                       {l.company}
@@ -195,6 +310,34 @@ export default function DeveloperLeadsPage({ leads }: { leads: Row[] }) {
                     <LocalTime iso={l.nextCallAt} mode="dateTime" />
                     {l.due && <span className="block text-xs">Due</span>}
                   </TableCell>
+                  <TableCell>
+                    <div className="flex items-center justify-end gap-1">
+                      <Button type="button" variant="outline" size="sm" onClick={() => setCalling(l)} aria-label={`Log a call to ${l.company}`}>
+                        <PhoneCall aria-hidden className="size-4" />
+                        Called
+                      </Button>
+                      <Link
+                        href={ADMIN_ROUTES.editDeveloperLead(l.id)}
+                        className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
+                        aria-label={`Edit ${l.company}`}
+                        title="Edit"
+                      >
+                        <Pencil aria-hidden className="size-4" />
+                      </Link>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        className="text-destructive hover:text-destructive"
+                        disabled={busy}
+                        onClick={() => setToDelete([l])}
+                        aria-label={`Delete ${l.company}`}
+                        title="Delete"
+                      >
+                        <Trash2 aria-hidden className="size-4" />
+                      </Button>
+                    </div>
+                  </TableCell>
                 </TableRow>
               ))
             )}
@@ -204,6 +347,34 @@ export default function DeveloperLeadsPage({ leads }: { leads: Row[] }) {
       <div className="mt-4">
         <Pagination page={current} pageCount={pageCount} onChange={setPage} />
       </div>
+
+      <Dialog open={calling !== null} onOpenChange={(o) => !o && setCalling(null)}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Called {calling?.company}</DialogTitle>
+            <DialogDescription>The outcome becomes the status; a callback date puts them back in the call order on that day.</DialogDescription>
+          </DialogHeader>
+          {calling && <LogCallForm key={calling.id} lead={calling} variant="plain" onLogged={() => setCalling(null)} />}
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={toDelete !== null}
+        onOpenChange={(o) => !o && setToDelete(null)}
+        title={toDelete?.length === 1 ? `Delete ${toDelete[0].company} permanently?` : `Delete ${toDelete?.length ?? 0} developers permanently?`}
+        description={
+          toDelete
+            ? `This removes ${toDelete.length === 1 ? "the developer" : "these developers"}, all numbers and details, and the whole call history (${callsIn(toDelete)} call${callsIn(toDelete) === 1 ? "" : "s"}). It can't be undone. To stop calling someone, set the status to “Do not call” instead.`
+            : ""
+        }
+        confirmLabel={toDelete && toDelete.length > 1 ? `Delete ${toDelete.length} permanently` : "Delete permanently"}
+        destructive
+        onConfirm={() => {
+          const targets = toDelete;
+          setToDelete(null);
+          if (targets?.length) remove(targets);
+        }}
+      />
     </AdminPage>
   );
 }

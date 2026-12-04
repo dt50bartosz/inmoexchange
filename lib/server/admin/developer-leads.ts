@@ -243,6 +243,26 @@ export async function deleteDeveloperLead(id: string): Promise<ActionResult<{ co
   return removed ? ok({ company: removed.company }) : fail("not_found");
 }
 
+const toObjectIds = (ids: string[]) => [...new Set(ids)].filter((id) => ObjectId.isValid(id)).map((id) => new ObjectId(id));
+
+/** Bulk delete (list → ticked rows): removes the leads and their call history permanently; returns the deleted company names. */
+export async function deleteDeveloperLeads(ids: string[]): Promise<string[]> {
+  const _ids = toObjectIds(ids);
+  if (!_ids.length) return [];
+  const docs = await collections.developerLeads.find({ _id: { $in: _ids } }, { projection: { company: 1 } }).toArray();
+  if (!docs.length) return [];
+  await collections.developerLeads.deleteMany({ _id: { $in: docs.map((d) => d._id) } });
+  return docs.map((d) => d.company);
+}
+
+/** Bulk status change (list → ticked rows). No call is logged and the next call date is kept. Returns how many changed. */
+export async function setDeveloperLeadsStatus(ids: string[], status: LeadStatus): Promise<number> {
+  const _ids = toObjectIds(ids);
+  if (!_ids.length) return 0;
+  const res = await collections.developerLeads.updateMany({ _id: { $in: _ids } }, { $set: { status, updatedAt: new Date() } });
+  return res.matchedCount;
+}
+
 /**
  * CSV import: rows already validated (leadCsvRowSchema). Rows that match an existing lead, or an earlier row of the
  * same file, are skipped and reported; the rest are added as new leads with the given source.

@@ -4,8 +4,15 @@
 import { fail, ok, zodFieldErrors, type ActionResult } from "@/lib/server/action-result";
 import { requireAdmin } from "@/lib/server/admin/current-admin";
 import { z } from "zod";
-import { createDeveloperLead, importDeveloperLeads, updateDeveloperLead } from "@/lib/server/admin/developer-leads";
-import { LEAD_IMPORT_MAX_ROWS, developerLeadSchema, leadCsvRowSchema } from "@/lib/schemas/developer-leads";
+import { recordAdminEvent } from "@/lib/server/platform-events";
+import {
+  createDeveloperLead,
+  deleteDeveloperLeads,
+  importDeveloperLeads,
+  setDeveloperLeadsStatus,
+  updateDeveloperLead,
+} from "@/lib/server/admin/developer-leads";
+import { LEAD_IMPORT_MAX_ROWS, LEAD_STATUSES, developerLeadSchema, leadCsvRowSchema } from "@/lib/schemas/developer-leads";
 import type { DeveloperLead, LeadDuplicate } from "@/types/developer-leads";
 
 /*
@@ -29,6 +36,32 @@ export async function updateDeveloperLeadAction(
   const parsed = developerLeadSchema.safeParse(input);
   if (!parsed.success) return fail("validation_error", zodFieldErrors(parsed.error));
   return updateDeveloperLead(id, parsed.data);
+}
+
+/** Ticked rows on the list (can be every developer). */
+const bulkIds = z.array(z.string().min(1).max(40)).min(1).max(5000);
+
+/**
+ * List → ticked rows → Delete: removes them and their call history permanently. Admin → Activity gets one record
+ * per developer, with the company name only (same as deleting one).
+ */
+export async function deleteDeveloperLeadsAction(ids: unknown): Promise<ActionResult<{ deleted: number }, "validation_error">> {
+  const admin = await requireAdmin();
+  const parsed = bulkIds.safeParse(ids);
+  if (!parsed.success) return fail("validation_error");
+  const companies = await deleteDeveloperLeads(parsed.data);
+  await Promise.all(
+    companies.map((company) => recordAdminEvent(admin, "lead_deleted", null, `Developer call contact “${company}” deleted permanently with its call history`))
+  );
+  return ok({ deleted: companies.length });
+}
+
+/** List → ticked rows → Change status (no call is logged). */
+export async function setDeveloperLeadsStatusAction(ids: unknown, status: unknown): Promise<ActionResult<{ changed: number }, "validation_error">> {
+  await requireAdmin();
+  const parsed = z.object({ ids: bulkIds, status: z.enum(LEAD_STATUSES) }).safeParse({ ids, status });
+  if (!parsed.success) return fail("validation_error");
+  return ok({ changed: await setDeveloperLeadsStatus(parsed.data.ids, parsed.data.status) });
 }
 
 export type ImportReport = {
